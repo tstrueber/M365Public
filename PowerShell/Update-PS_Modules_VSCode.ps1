@@ -1,5 +1,5 @@
 # Update PowerShell 7, common PowerShell modules, and VS Code
-# Version 2.5 - 2026-11-17
+# Version 2.6 - 2026-11-17
 # for the most recent version of the script check out the public github repository: https://github.com/tstrueber/M365Public/blob/main/PowerShell/Update-PS_Modules_VSCode.ps1
 #region Variables
 param(
@@ -22,6 +22,12 @@ $temppath = "C:\Temp" #temp path for downloading the setup files
 $VSCodeInstallPath = "C:\Program Files\Microsoft VS Code" # system-wide VS Code installation
 $psmodulepath = "C:\Program Files\PowerShell\Modules" # where the updated PowerShell modules are installed
 $tempPsmodulepath = "C:\Temp\InstallPSModules" # temporary path for installing PowerShell modules
+
+# Proxy settings - set $useProxy = $true to route all downloads (GitHub, PSGallery, VS Code, Git, PowerShell, winget) through a proxy.
+# The proxy authenticates with the Windows credentials of the account running the script (DefaultNetworkCredentials).
+$useProxy = $false
+$proxyUrl = "http://proxy.example.local" # proxy URL or host name (http:// is added if no scheme is given)
+$proxyPort = 8080
 
 # Define the set of modules installed and updated from the PowerShell Gallery that we want to maintain - edit this set of modules to include the modules 
 # you want to process.
@@ -50,6 +56,9 @@ function Get-GitHubVersion($url)
     Write-Host "Retrieving version from GitHub - attempt $counter / $maxtries"
     try {
       $request = [System.Net.WebRequest]::Create($url)
+      if ($useProxy) {
+        $request.Proxy = $ProxyObject
+      }
       $response = $request.GetResponse()
       $realTagUrl = $response.ResponseUri.OriginalString
       $response.Close()
@@ -97,6 +106,10 @@ function Save-FileDownload
         ConnectionTimeoutSeconds = 60
       }
       if ($SkipCertificateCheck) { $iwrParams.SkipCertificateCheck = $true }
+      if ($useProxy) {
+        $iwrParams.Proxy = $ProxyString
+        $iwrParams.ProxyUseDefaultCredentials = $true
+      }
       Invoke-WebRequest @iwrParams
 
       if (-not (Test-Path -Path $Destination) -or (Get-Item -Path $Destination).Length -eq 0) {
@@ -485,6 +498,29 @@ If ($Host.Version.Major -lt 7) {
     Write-Host ("Current version is {0}. This script requires PowerShell 7" -f $Host.Version) -ForegroundColor Red
     Stop-Transcript
     exit 1
+}
+
+# Apply the proxy settings for all network requests of this session.
+if ($useProxy) {
+  $ProxyHost = if ($proxyUrl -match '^[a-z][a-z0-9+.-]*://') { $proxyUrl.TrimEnd('/') } else { "http://$($proxyUrl.TrimEnd('/'))" }
+  $ProxyHost = $ProxyHost -replace ':\d+$', '' # the port is taken from $proxyPort
+  $ProxyString = "$ProxyHost`:$proxyPort"
+  $ProxyObject = New-Object System.Net.WebProxy($ProxyString)
+  $ProxyObject.BypassProxyOnLocal = $true
+  $ProxyObject.Credentials = [System.Net.CredentialCache]::DefaultNetworkCredentials
+
+  # HttpClient: Invoke-WebRequest, Find-Module/Save-Module (PSGallery)
+  [System.Net.Http.HttpClient]::DefaultProxy = $ProxyObject
+  # WebRequest: legacy .NET requests
+  [System.Net.WebRequest]::DefaultWebProxy = $ProxyObject
+  # Environment variables for child processes (VS Code CLI extension update, git, ...)
+  $env:HTTP_PROXY = $ProxyString
+  $env:HTTPS_PROXY = $ProxyString
+  $env:NO_PROXY = "localhost,127.0.0.1"
+  Write-Host "Proxy enabled: $ProxyString" -ForegroundColor Cyan
+}
+else {
+  Write-Host "Proxy disabled - using direct connection / system defaults." -ForegroundColor Cyan
 }
 
 if ($PostPowerShellUpdateCheck) {
@@ -907,6 +943,17 @@ else {
     Write-Host "winget is available. Checking for a PowerShell upgrade..." -ForegroundColor Cyan
     # --exact avoids matching Microsoft.PowerShell.Preview; the agreement switches prevent interactive prompts.
     $WingetCommonArgs = @('--id', 'Microsoft.PowerShell', '--exact', '--source', 'winget', '--accept-source-agreements', '--disable-interactivity')
+
+    # winget only accepts --proxy when the admin setting ProxyCommandLineOptions is enabled (requires admin rights).
+    if ($useProxy) {
+      & $WingetCommand.Source settings --enable ProxyCommandLineOptions 2>&1 | Out-Null
+      if ($LASTEXITCODE -eq 0) {
+        $WingetCommonArgs += @('--proxy', $ProxyString)
+      }
+      else {
+        Write-Host "Could not enable the winget admin setting ProxyCommandLineOptions (exit code $LASTEXITCODE). winget uses the system proxy settings." -ForegroundColor Yellow
+      }
+    }
 
     $WingetListOutput = $null
     try {
