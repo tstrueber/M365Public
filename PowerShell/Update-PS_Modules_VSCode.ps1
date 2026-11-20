@@ -1,5 +1,5 @@
 # Update PowerShell 7, common PowerShell modules, and VS Code
-# Version 2.6 - 2026-11-17
+# Version 2.7 - 2026-11-20
 # for the most recent version of the script check out the public github repository: https://github.com/tstrueber/M365Public/blob/main/PowerShell/Update-PS_Modules_VSCode.ps1
 #region Variables
 param(
@@ -91,43 +91,90 @@ function Save-FileDownload
     [int]$WaitTimeSeconds = 5,
     [switch]$SkipCertificateCheck
   )
-  # The progress bar slows down Invoke-WebRequest considerably for large files.
-  $ProgressPreference = 'SilentlyContinue'
+  # HttpClient is used instead of Invoke-WebRequest on purpose: Start-Transcript logs every
+  # Invoke-WebRequest error as "TerminatingError" even when it is caught, which would flood the
+  # log with errors of attempts that are simply retried.
+  $timeoutSeconds = 60
   $counter = 1
   $success = $false
+  $lastError = $null
   do {
     Write-Host "$(Get-Date -Format "HH:mm:ss") Attempt $counter / $MaxTries : downloading $Url"
+    $handler = $null
+    $client = $null
+    $response = $null
+    $stream = $null
+    $fileStream = $null
     try {
-      $iwrParams = @{
-        Uri                      = $Url
-        OutFile                  = $Destination
-        ErrorAction              = 'Stop'
-        OperationTimeoutSeconds  = 60
-        ConnectionTimeoutSeconds = 60
+      $handler = [System.Net.Http.HttpClientHandler]::new()
+      if ($SkipCertificateCheck) {
+        $handler.ServerCertificateCustomValidationCallback = [System.Net.Http.HttpClientHandler]::DangerousAcceptAnyServerCertificateValidator
       }
-      if ($SkipCertificateCheck) { $iwrParams.SkipCertificateCheck = $true }
       if ($useProxy) {
-        $iwrParams.Proxy = $ProxyString
-        $iwrParams.ProxyUseDefaultCredentials = $true
+        $handler.Proxy = $ProxyObject
+        $handler.UseProxy = $true
       }
-      Invoke-WebRequest @iwrParams
+      $client = [System.Net.Http.HttpClient]::new($handler)
+      $client.Timeout = [System.Threading.Timeout]::InfiniteTimeSpan
 
-      if (-not (Test-Path -Path $Destination) -or (Get-Item -Path $Destination).Length -eq 0) {
-        throw "The downloaded file is missing or empty: $Destination"
+      # Connect / response header timeout
+      $cts = [System.Threading.CancellationTokenSource]::new()
+      $cts.CancelAfter([TimeSpan]::FromSeconds($timeoutSeconds))
+      $response = $client.GetAsync($Url, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead, $cts.Token).GetAwaiter().GetResult()
+      $cts.Dispose()
+
+      if (-not $response.IsSuccessStatusCode) {
+        $lastError = "HTTP status $([int]$response.StatusCode) ($($response.ReasonPhrase))"
       }
-      $success = $true
-      Write-Host "Download completed successfully: $Destination" -ForegroundColor Green
+      else {
+        $stream = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+        $fileStream = [System.IO.File]::Create($Destination)
+        $buffer = [byte[]]::new(81920)
+        do {
+          # Stall timeout: abort when no data is received for $timeoutSeconds seconds
+          $cts = [System.Threading.CancellationTokenSource]::new()
+          $cts.CancelAfter([TimeSpan]::FromSeconds($timeoutSeconds))
+          $read = $stream.ReadAsync($buffer, 0, $buffer.Length, $cts.Token).GetAwaiter().GetResult()
+          $cts.Dispose()
+          if ($read -gt 0) { $fileStream.Write($buffer, 0, $read) }
+        }
+        while ($read -gt 0)
+        $fileStream.Dispose()
+        $fileStream = $null
+
+        if (-not (Test-Path -Path $Destination) -or (Get-Item -Path $Destination).Length -eq 0) {
+          $lastError = "The downloaded file is missing or empty: $Destination"
+        }
+        else {
+          $success = $true
+          Write-Host "Download completed successfully: $Destination" -ForegroundColor Green
+        }
+      }
+    }
+    catch [System.OperationCanceledException] {
+      $lastError = "Timeout: no response from the server within $timeoutSeconds seconds."
     }
     catch {
-      Write-Host "$(Get-Date -Format "HH:mm:ss") Download failed! Error: $PSItem" -ForegroundColor Red
+      $lastError = if ($PSItem.Exception.InnerException) { $PSItem.Exception.InnerException.Message } else { $PSItem.Exception.Message }
+    }
+    finally {
+      if ($fileStream) { $fileStream.Dispose() }
+      if ($stream) { $stream.Dispose() }
+      if ($response) { $response.Dispose() }
+      if ($client) { $client.Dispose() }
+      elseif ($handler) { $handler.Dispose() }
+    }
+
+    if (-not $success) {
       if (Test-Path -Path $Destination) {
         Remove-Item -Path $Destination -Force -ErrorAction SilentlyContinue
       }
+      # Errors of intermediate attempts are not shown; only the last one when giving up.
       if ($counter -lt $MaxTries) {
-        Write-Host "Waiting $WaitTimeSeconds seconds before the next attempt." -ForegroundColor Red
         Start-Sleep -Seconds $WaitTimeSeconds
       }
       else {
+        Write-Host "$(Get-Date -Format "HH:mm:ss") Download failed! Error: $lastError" -ForegroundColor Red
         Write-Host "Maximum number of attempts reached, giving up!" -ForegroundColor Red
       }
     }
