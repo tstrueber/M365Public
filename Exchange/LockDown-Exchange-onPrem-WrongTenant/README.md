@@ -22,12 +22,22 @@ When your MX record points to a third-party email security gateway or to your on
 | Applies to | Messages from senders outside the organization (`FromScope NotInOrganization`) |
 | Action | Reject with `5.7.1` and the text `You are not allowed to send email directly, use MX` |
 | Exception 1 | The `X-OriginatorOrg` header contains one of your accepted domains (mail from your own organization / hybrid) |
-| Exception 2 | A `Received` header contains one of the allowed gateway IP addresses |
+| Exception 2 | A `Received` header contains one of the allowed gateway IP addresses (only if `$AllowedIPs` is not empty) |
 | Audit severity | High |
 | Incident report | Sent to the incident mailbox for every rejected message (see below) |
 | Test scope | Optional: only messages to one test recipient (see below) |
 
 5. Shows the resulting rule (name, state, mode, test scope, incident report settings, description).
+
+## Logging
+
+Every run writes a transcript to the folder the script is located in:
+
+- `LockDown-Exchange-onPrem-WrongTenant_YYYY-MM-DD_HHMMSS.log`
+
+The transcript starts with the server name, the user, and the test mode settings. It then contains all script output, including the resulting rule. The transcript is always closed, even if the script fails. The error message is written to the log before the script stops.
+
+If you run only a selection of the script (for example with F8 in an editor), the script folder is not known, and the log is written to the current folder instead.
 
 ## Incident Report
 
@@ -35,7 +45,7 @@ Each rejected message also generates an incident report to `$IncidentMailbox` (d
 
 - Sender, Recipients, Subject, CC, BCC
 - Severity and the rule that matched (`RuleDetections`)
-- The DLP fields `SenderOverrideJustification`, `FalsePositive`, `DataClassifications` and `IdMatch`. These are only filled for DLP matches and stay empty here.
+- The DLP fields `Override`, `FalsePositive`, `DataClassifications` and `IdMatch`. These are only filled for DLP matches and stay empty here.
 - The original message as an attachment (`AttachOriginalMail`)
 
 > **Note:** Because the original message is attached, the incident mailbox receives full copies of the rejected email. Restrict access to it accordingly.
@@ -65,6 +75,20 @@ Use the `-TestMode` switch to try the rule on a single recipient before you enab
 4. Send internal and hybrid mail to the test recipient. It should be delivered.
 5. If everything works, run the script without `-TestMode`.
 
+## Edge Transport Servers
+
+The script detects an Edge Transport server (registry key `EdgeTransportRole`, with `Get-ExchangeServer` as a fallback). Edge supports only a subset of rule conditions and actions, so on Edge the rule is built differently:
+
+| Feature | Mailbox server / Exchange Online | Edge Transport server |
+|---|---|---|
+| Reject | NDR with `RejectMessageReasonText` and `5.7.1` | Rejected in the SMTP session (`SmtpRejectMessageRejectStatusCode 550`, text `5.7.1 <RejectText>`) |
+| Incident report | Yes | Not available. An event is written to the Application log instead (`LogEventText`) |
+| Audit severity | High | Not available |
+| Test scope condition | `SentTo` | `AnyOfRecipientAddressContainsWords` |
+| Exceptions (`X-OriginatorOrg`, gateway IPs) | Yes | Yes |
+
+> **Note:** On Edge, test mode matches a message if any of its recipients contains the test address, so a message to several recipients is rejected for all of them. Edge rules are stored locally and are not replicated, so run the script on each Edge server.
+
 ## Parameters
 
 | Parameter | Description | Default |
@@ -80,11 +104,11 @@ Edit these values in the script before running it:
 - `$RejectText`: Text returned to the sender in the NDR.
 - `$IncidentMailbox`: Mailbox that receives the incident reports.
 - `$IncidentReportContent`: Fields included in the incident report.
-- `$AllowedIPs`: IP addresses of your email security gateway or other allowed relays.
+- `$AllowedIPs`: IP addresses of your email security gateway or other allowed relays. Set it to `@()` if you have no gateway. The rule then has no IP exception, and only mail from your own organization (`X-OriginatorOrg`) is exempt. If an existing rule still has an IP exception, the script removes it.
 - Default value of `-TestRecipient` (optional).
 
 ## Requirements
 
-- A PowerShell session connected to Exchange Online (`Connect-ExchangeOnline`).
+- Exchange Management Shell on an Exchange Mailbox or Edge Transport server, or a PowerShell session connected to Exchange Online (`Connect-ExchangeOnline`).
 - Permission to manage transport rules (for example the *Organization Management* or *Transport Rules* role).
-- The IP addresses of your gateway as they appear in the `Received` headers of inbound messages.
+- If you use a gateway: its IP addresses as they appear in the `Received` headers of inbound messages.
