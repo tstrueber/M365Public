@@ -1,5 +1,5 @@
 <#
-  Test phase:  .\LockDown-Exchange-onPrem-WrongTenant.ps1 -TestMode
+  Test phase:  .\LockDown-Exchange-onPrem-WrongTenant.ps1 -TestMode -TestRecipient "testuser@contoso.com"
                -> rule only applies to mail sent to $TestRecipient
   Go live:     .\LockDown-Exchange-onPrem-WrongTenant.ps1
                -> recipient scope is removed, rule applies to all recipients
