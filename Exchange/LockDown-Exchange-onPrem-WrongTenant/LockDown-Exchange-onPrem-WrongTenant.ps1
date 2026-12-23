@@ -1,18 +1,34 @@
 <#
   Test phase:  .\LockDown-Exchange-onPrem-WrongTenant.ps1 -TestMode -TestRecipient "testuser@contoso.com"
                -> rule only applies to mail sent to $TestRecipient
+  Audit mode:  .\LockDown-Exchange-onPrem-WrongTenant.ps1 -AuditMode
+               -> rule applies to all recipients, but does NOT reject:
+                  every matching message is delivered and an incident report is sent
   Go live:     .\LockDown-Exchange-onPrem-WrongTenant.ps1
-               -> recipient scope is removed, rule applies to all recipients
+               -> recipient scope is removed, rule applies to all recipients and rejects
 
   On an Edge Transport server the script detects the role and uses only
   Edge-supported parameters (SMTP reject + event log, no incident report).
+  In audit mode on Edge, matching messages are only logged to the Application event log.
+
+  Switching between audit mode and reject mode recreates the rule (same priority and state),
+  because an existing action cannot reliably be removed with Set-TransportRule.
+
+  Script has to be run in the Exchange Management Shell or with the Exchange module loaded.
 #>
+[CmdletBinding(DefaultParameterSetName = "Production")]
 param(
     # Limit the rule to a single test recipient
+    [Parameter(ParameterSetName = "Test", Mandatory)]
     [switch]$TestMode,
 
     # Recipient the rule is scoped to while -TestMode is set
-    [string]$TestRecipient = "testuser@contoso.com"
+    [Parameter(ParameterSetName = "Test")]
+    [string]$TestRecipient = "testuser@contoso.com",
+
+    # Do not reject - apply to all recipients and only generate incident reports
+    [Parameter(ParameterSetName = "Audit", Mandatory)]
+    [switch]$AuditMode
 )
 
 $RuleName   = "Controlling Hybrid Mail Flow"
@@ -26,7 +42,7 @@ $AllowedIPs = @(
     "192.168.1.2"
 )
 
-# Mailbox that receives an incident report for every rejected message
+# Mailbox that receives an incident report for every matching message
 $IncidentMailbox = "incidents@contoso.com"
 
 # Everything an incident report can contain, plus the original message as attachment.
@@ -53,7 +69,8 @@ $LogName   = if ($PSCommandPath) { [IO.Path]::GetFileNameWithoutExtension($PSCom
 $LogFile   = Join-Path $LogFolder ("{0}_{1:yyyy-MM-dd_HHmmss}.log" -f $LogName, (Get-Date))
 Start-Transcript -Path $LogFile | Out-Null
 Write-Host "Transcript: $LogFile"
-Write-Host "Server: $env:COMPUTERNAME | User: $env:USERDOMAIN\$env:USERNAME | TestMode: $TestMode | TestRecipient: $TestRecipient"
+$RunMode = if ($AuditMode) { "Audit" } elseif ($TestMode) { "Test" } else { "Production" }
+Write-Host "Server: $env:COMPUTERNAME | User: $env:USERDOMAIN\$env:USERNAME | Mode: $RunMode$(if ($TestMode) { " | TestRecipient: $TestRecipient" })"
 
 try {
     # All accepted domains (includes *.onmicrosoft.com and *.mail.onmicrosoft.com in EXO)
@@ -84,27 +101,50 @@ try {
 
     if ($IsEdge) {
         Write-Host "Edge Transport server detected - using Edge-supported parameters only" -ForegroundColor Cyan
-        Write-Warning "Incident reports and audit severity are not available on Edge. Rejected messages are logged to the Application event log instead."
+        Write-Warning "Incident reports and audit severity are not available on Edge. Matching messages are logged to the Application event log instead."
 
-        # Edge rejects in the SMTP session instead of sending an NDR
-        $RuleParams.SmtpRejectMessageRejectStatusCode = "550"
-        $RuleParams.SmtpRejectMessageRejectText       = "5.7.1 $RejectText"
-        $RuleParams.LogEventText                      = "Rule '$RuleName' rejected a message that did not arrive through the MX/gateway"
+        if ($AuditMode) {
+            # Audit on Edge: no reject, only an event log entry
+            $RuleParams.LogEventText = "AUDIT: Rule '$RuleName' matched a message that did not arrive through the MX/gateway (not rejected)"
+        }
+        else {
+            # Edge rejects in the SMTP session instead of sending an NDR
+            $RuleParams.SmtpRejectMessageRejectStatusCode = "550"
+            $RuleParams.SmtpRejectMessageRejectText       = "5.7.1 $RejectText"
+            $RuleParams.LogEventText                      = "Rule '$RuleName' rejected a message that did not arrive through the MX/gateway"
+        }
 
         # Recipient condition used for test mode (SentTo is not available on Edge)
         $TestScopeParam = "AnyOfRecipientAddressContainsWords"
     }
     else {
-        $RuleParams.SetAuditSeverity                = "High"
-        $RuleParams.RejectMessageReasonText         = $RejectText
-        $RuleParams.RejectMessageEnhancedStatusCode = "5.7.1"
-        $RuleParams.GenerateIncidentReport          = $IncidentMailbox
-        $RuleParams.IncidentReportContent           = $IncidentReportContent
+        $RuleParams.SetAuditSeverity      = "High"
+        $RuleParams.GenerateIncidentReport = $IncidentMailbox
+        $RuleParams.IncidentReportContent  = $IncidentReportContent
+
+        if (-not $AuditMode) {
+            $RuleParams.RejectMessageReasonText         = $RejectText
+            $RuleParams.RejectMessageEnhancedStatusCode = "5.7.1"
+        }
 
         $TestScopeParam = "SentTo"
     }
 
     $ExistingRule = Get-TransportRule -Identity $RuleName -ErrorAction SilentlyContinue
+
+    # Switching between audit (no reject) and reject: recreate the rule with the same priority and state
+    if ($ExistingRule) {
+        $ExistingRejects = [bool]($ExistingRule.RejectMessageReasonText -or $ExistingRule.RejectMessageEnhancedStatusCode -or
+                                  $ExistingRule.SmtpRejectMessageRejectStatusCode -or $ExistingRule.SmtpRejectMessageRejectText)
+        if ($ExistingRejects -eq [bool]$AuditMode) {
+            $Direction = if ($AuditMode) { "reject -> audit" } else { "audit -> reject" }
+            Write-Host "Action changes ($Direction) - recreating rule '$RuleName' (priority $($ExistingRule.Priority), state $($ExistingRule.State))" -ForegroundColor Magenta
+            $RuleParams.Priority = $ExistingRule.Priority
+            $RuleParams.Enabled  = ($ExistingRule.State -eq "Enabled")
+            Remove-TransportRule -Identity $RuleName -Confirm:$false -ErrorAction Stop
+            $ExistingRule = $null
+        }
+    }
 
     # Gateway IP exception: add it if IPs are configured, otherwise clear it on an existing rule
     if ($IPPatterns.Count) {
@@ -117,14 +157,19 @@ try {
         $RuleParams.ExceptIfHeaderMatchesPatterns      = $null
     }
 
-    # Test phase: scope to one recipient. Go live: clear the scope on an existing rule.
+    # Test phase: scope to one recipient. Audit / go live: clear the scope on an existing rule.
     if ($TestMode) {
         Write-Host "TEST MODE - rule only applies to mail sent to $TestRecipient" -ForegroundColor Cyan
         $RuleParams[$TestScopeParam] = $TestRecipient
     }
-    elseif ($ExistingRule -and $ExistingRule.$TestScopeParam) {
-        Write-Host "PRODUCTION - removing test scope ($($ExistingRule.$TestScopeParam -join ', '))" -ForegroundColor Magenta
-        $RuleParams[$TestScopeParam] = $null
+    else {
+        if ($AuditMode) {
+            Write-Host "AUDIT MODE - rule applies to all recipients, messages are NOT rejected, only reported" -ForegroundColor Cyan
+        }
+        if ($ExistingRule -and $ExistingRule.$TestScopeParam) {
+            Write-Host "Removing test scope ($($ExistingRule.$TestScopeParam -join ', '))" -ForegroundColor Magenta
+            $RuleParams[$TestScopeParam] = $null
+        }
     }
 
     # Create or update
@@ -134,14 +179,15 @@ try {
     }
     else {
         Write-Host "Rule '$RuleName' not found - creating..." -ForegroundColor Green
-        New-TransportRule -Name $RuleName @RuleParams -Enabled $true -ErrorAction Stop
+        if (-not $RuleParams.ContainsKey("Enabled")) { $RuleParams.Enabled = $true }
+        New-TransportRule -Name $RuleName @RuleParams -ErrorAction Stop
     }
 
     # Show result
     $ShowProps = if ($IsEdge) {
-        "Name", "State", "Mode", $TestScopeParam, "SmtpRejectMessageRejectStatusCode", "SmtpRejectMessageRejectText", "LogEventText", "Description"
+        "Name", "State", "Mode", "Priority", $TestScopeParam, "SmtpRejectMessageRejectStatusCode", "SmtpRejectMessageRejectText", "LogEventText", "Description"
     } else {
-        "Name", "State", "Mode", $TestScopeParam, "GenerateIncidentReport", "IncidentReportContent", "Description"
+        "Name", "State", "Mode", "Priority", $TestScopeParam, "RejectMessageReasonText", "GenerateIncidentReport", "IncidentReportContent", "Description"
     }
     Get-TransportRule -Identity $RuleName | Format-List $ShowProps
 }
